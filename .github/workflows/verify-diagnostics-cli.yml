@@ -1,0 +1,41 @@
+name: Verify diagnostics CLI
+
+# Builds and tests the `zed --diagnostics` feature on Linux, where the GUI
+# layer compiles without Apple's Metal toolchain (no Xcode required). Runs on a
+# standard GitHub-hosted runner, so it works on a fork with Actions enabled.
+
+on:
+  push:
+    branches: ["feature/cli-diagnostics-ipc"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          ./script/linux
+
+      - name: Download WASI SDK (extensions)
+        run: ./script/download-wasi-sdk
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check (cli + zed)
+        run: cargo check -p cli -p zed
+
+      - name: cargo test (open_listener)
+        run: cargo test -p zed open_listener
+
+      - name: clippy (cli + zed)
+        run: cargo clippy -p cli -p zed -- -D warnings
