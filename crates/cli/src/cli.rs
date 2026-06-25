@@ -73,6 +73,15 @@ pub enum CliRequest {
     SetOpenBehavior {
         behavior: CliBehaviorSetting,
     },
+    /// Query LSP diagnostics from an already-running Zed instance.
+    ///
+    /// The response is streamed back as JSON via `CliResponse::Stdout`, then
+    /// terminated with `CliResponse::Exit`. When `paths` is empty, a
+    /// project-wide summary is returned instead of per-file diagnostics.
+    Diagnostics {
+        /// Files to query. Empty means a project-wide summary.
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

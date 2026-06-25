@@ -15,6 +15,7 @@ use futures::future;
 use futures::{FutureExt, StreamExt};
 use git_ui::{file_diff_view::FileDiffView, multi_diff_view::MultiDiffView};
 use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
+use language::OffsetRangeExt;
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
@@ -658,8 +659,202 @@ pub async fn handle_cli_connection(
                 // resolve_open_behavior
                 debug_panic!("unexpected SetOpenBehavior message");
             }
+            CliRequest::Diagnostics { paths } => {
+                handle_diagnostics_request(paths, responses.as_ref(), cx).await;
+            }
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct DiagnosticReport {
+    path: String,
+    /// Whether fresh diagnostics were successfully pulled from the language
+    /// server. When false, the diagnostics may be stale or empty.
+    refreshed: bool,
+    diagnostics: Vec<DiagnosticJson>,
+}
+
+#[derive(serde::Serialize)]
+struct DiagnosticJson {
+    severity: &'static str,
+    line_start: u32,
+    column_start: u32,
+    line_end: u32,
+    column_end: u32,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct ProjectDiagnosticSummaryJson {
+    path: String,
+    error_count: usize,
+    warning_count: usize,
+}
+
+/// Maximum time to wait for a language server to respond to a diagnostics pull
+/// before falling back to whatever diagnostics are already cached. Keeps the
+/// CLI (and any hook invoking it) from hanging on an unresponsive server.
+const DIAGNOSTICS_PULL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Handles `zed --diagnostics`: queries the LSP diagnostics of an
+/// already-running Zed instance and streams the result back as JSON.
+async fn handle_diagnostics_request(
+    paths: Vec<String>,
+    responses: &dyn CliResponseSink,
+    cx: &mut AsyncApp,
+) {
+    match collect_diagnostics_json(paths, cx).await {
+        Ok(message) => {
+            responses.send(CliResponse::Stdout { message }).log_err();
+            responses.send(CliResponse::Exit { status: 0 }).log_err();
+        }
+        Err(error) => {
+            let message = serde_json::json!({ "error": error.to_string() }).to_string();
+            responses.send(CliResponse::Stderr { message }).log_err();
+            responses.send(CliResponse::Exit { status: 1 }).log_err();
+        }
+    }
+}
+
+/// Finds the project (in any open window) whose worktrees contain `path`.
+fn project_for_path(
+    path: &Path,
+    cx: &mut AsyncApp,
+) -> Option<(gpui::Entity<project::Project>, project::ProjectPath)> {
+    cx.update(|cx| {
+        for window in cx.windows() {
+            let Some(multi_workspace) = window.downcast::<MultiWorkspace>() else {
+                continue;
+            };
+            let Ok(multi_workspace) = multi_workspace.read(cx) else {
+                continue;
+            };
+            for workspace in multi_workspace.workspaces() {
+                let project = workspace.read(cx).project().clone();
+                if let Some(project_path) = project.read(cx).find_project_path(path, cx) {
+                    return Some((project, project_path));
+                }
+            }
+        }
+        None
+    })
+}
+
+async fn collect_diagnostics_json(paths: Vec<String>, cx: &mut AsyncApp) -> Result<String> {
+    if paths.is_empty() {
+        let summaries = project_diagnostic_summaries(cx);
+        return Ok(serde_json::to_string(&summaries)?);
+    }
+
+    let mut reports = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path_buf = PathBuf::from(&path);
+        let (project, project_path) = project_for_path(&path_buf, cx)
+            .with_context(|| format!("{path} is not open in any Zed window"))?;
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(project_path.clone(), cx)
+            })
+            .await
+            .with_context(|| format!("opening buffer for {path}"))?;
+
+        let lsp_store = project.read_with(cx, |project, _cx| project.lsp_store());
+        let pull = lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store.pull_diagnostics_for_buffer(buffer.clone(), cx)
+        });
+
+        let timeout = cx.background_executor().timer(DIAGNOSTICS_PULL_TIMEOUT);
+        let refreshed = futures::select_biased! {
+            result = pull.fuse() => result.is_ok(),
+            _ = timeout.fuse() => false,
+        };
+
+        let snapshot = buffer.read_with(cx, |buffer, _cx| buffer.snapshot());
+        let mut diagnostics = Vec::new();
+        for (_, group) in snapshot.diagnostic_groups(None) {
+            let Some(entry) = group.entries.get(group.primary_ix) else {
+                continue;
+            };
+            let severity = match entry.diagnostic.severity {
+                language::DiagnosticSeverity::ERROR => "error",
+                language::DiagnosticSeverity::WARNING => "warning",
+                _ => continue,
+            };
+            let range = entry.range.to_point(&snapshot);
+            let code = entry
+                .diagnostic
+                .code
+                .as_ref()
+                .and_then(|code| serde_json::to_value(code).ok());
+            diagnostics.push(DiagnosticJson {
+                severity,
+                line_start: range.start.row + 1,
+                column_start: range.start.column + 1,
+                line_end: range.end.row + 1,
+                column_end: range.end.column + 1,
+                message: entry.diagnostic.message.clone(),
+                source: entry.diagnostic.source.clone(),
+                code,
+            });
+        }
+
+        reports.push(DiagnosticReport {
+            path,
+            refreshed,
+            diagnostics,
+        });
+    }
+
+    Ok(serde_json::to_string(&reports)?)
+}
+
+/// Collects per-file diagnostic summaries across every open project,
+/// deduplicating by absolute path.
+fn project_diagnostic_summaries(cx: &mut AsyncApp) -> Vec<ProjectDiagnosticSummaryJson> {
+    cx.update(|cx| {
+        let mut seen = std::collections::HashSet::new();
+        let mut summaries = Vec::new();
+        for window in cx.windows() {
+            let Some(multi_workspace) = window.downcast::<MultiWorkspace>() else {
+                continue;
+            };
+            let Ok(multi_workspace) = multi_workspace.read(cx) else {
+                continue;
+            };
+            for workspace in multi_workspace.workspaces() {
+                let project = workspace.read(cx).project().read(cx);
+                for (project_path, _, summary) in project.diagnostic_summaries(true, cx) {
+                    if summary.error_count == 0 && summary.warning_count == 0 {
+                        continue;
+                    }
+                    let Some(worktree) = project.worktree_for_id(project_path.worktree_id, cx)
+                    else {
+                        continue;
+                    };
+                    let absolute = worktree
+                        .read(cx)
+                        .absolutize(&project_path.path)
+                        .display()
+                        .to_string();
+                    if !seen.insert(absolute.clone()) {
+                        continue;
+                    }
+                    summaries.push(ProjectDiagnosticSummaryJson {
+                        path: absolute,
+                        error_count: summary.error_count,
+                        warning_count: summary.warning_count,
+                    });
+                }
+            }
+        }
+        summaries
+    })
 }
 
 /// Resolves the CLI open behavior when no explicit flag (`-n`, `-e`, `--reuse`)
@@ -2785,5 +2980,136 @@ mod tests {
         );
         // File opened in existing window
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    /// Drives a `CliRequest::Diagnostics` through the Zed-side handler and
+    /// collects the streamed stdout/stderr plus the exit status.
+    fn run_cli_diagnostics(
+        cx: &mut TestAppContext,
+        app_state: Arc<AppState>,
+        paths: Vec<String>,
+    ) -> (i32, Vec<String>, Vec<String>) {
+        cx.executor().allow_parking();
+
+        let (request_tx, request_rx) = mpsc::unbounded::<CliRequest>();
+        let (response_tx, response_rx) = std::sync::mpsc::channel::<CliResponse>();
+        let response_sink: Box<dyn CliResponseSink> = Box::new(SyncResponseSender(response_tx));
+
+        cx.spawn(|mut cx| async move {
+            handle_cli_connection((request_rx, response_sink), app_state, &mut cx).await;
+        })
+        .detach();
+
+        let cli_thread =
+            std::thread::spawn(move || -> anyhow::Result<(i32, Vec<String>, Vec<String>)> {
+                request_tx
+                    .unbounded_send(CliRequest::Diagnostics { paths })
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                while let Ok(response) = response_rx.recv() {
+                    match response {
+                        CliResponse::Ping => {}
+                        CliResponse::Stdout { message } => stdout.push(message),
+                        CliResponse::Stderr { message } => stderr.push(message),
+                        CliResponse::Exit { status } => return Ok((status, stdout, stderr)),
+                        CliResponse::PromptOpenBehavior => {}
+                    }
+                }
+
+                anyhow::bail!("CLI response channel closed without Exit")
+            });
+
+        while !cli_thread.is_finished() {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let result = cli_thread.join().unwrap().expect("CLI loop failed");
+        cx.run_until_parked();
+        result
+    }
+
+    #[gpui::test]
+    async fn test_diagnostics_path_not_open_returns_error(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+
+        let (status, stdout, stderr) = run_cli_diagnostics(
+            cx,
+            app_state,
+            vec![path!("/project/src/main.rs").to_string()],
+        );
+
+        assert_eq!(status, 1, "querying a path not open in any window should fail");
+        assert!(stdout.is_empty(), "no stdout expected, got: {stdout:?}");
+        let payload: serde_json::Value =
+            serde_json::from_str(&stderr.concat()).expect("stderr should be JSON");
+        assert!(
+            payload.get("error").is_some(),
+            "error payload expected, got: {payload}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diagnostics_open_file_without_diagnostics(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/project"),
+                json!({ "src": { "main.rs": "fn main() {}" } }),
+            )
+            .await;
+
+        open_workspace_file(path!("/project"), Default::default(), app_state.clone(), cx).await;
+        cx.run_until_parked();
+
+        let (status, stdout, stderr) = run_cli_diagnostics(
+            cx,
+            app_state,
+            vec![path!("/project/src/main.rs").to_string()],
+        );
+
+        assert_eq!(status, 0, "stderr: {stderr:?}");
+        let reports: serde_json::Value =
+            serde_json::from_str(&stdout.concat()).expect("stdout should be JSON");
+        let reports = reports.as_array().expect("reports should be an array");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0]["diagnostics"]
+                .as_array()
+                .expect("diagnostics should be an array")
+                .len(),
+            0,
+            "a clean file should report no diagnostics"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diagnostics_project_summary_when_clean(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/project"),
+                json!({ "src": { "main.rs": "fn main() {}" } }),
+            )
+            .await;
+
+        open_workspace_file(path!("/project"), Default::default(), app_state.clone(), cx).await;
+        cx.run_until_parked();
+
+        let (status, stdout, stderr) = run_cli_diagnostics(cx, app_state, vec![]);
+
+        assert_eq!(status, 0, "stderr: {stderr:?}");
+        let summary: serde_json::Value =
+            serde_json::from_str(&stdout.concat()).expect("stdout should be JSON");
+        assert!(
+            summary.as_array().expect("summary should be an array").is_empty(),
+            "a clean project should report no diagnostic summaries"
+        );
     }
 }
